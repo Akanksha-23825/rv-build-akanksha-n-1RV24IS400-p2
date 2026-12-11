@@ -104,7 +104,7 @@ I have done this much pls give me next steps....dont use too much tokens
 - Cash and UPI both count. Difference = collected - expected (excluding pending).
 
 ## One thing the AI got wrong and how I caught it
-The editor's first version left out the separate cash and UPI columns, and showed a difference of 951 on R1's SF3022 row while R1's total difference was 1250. I caught it by comparing the running page with ASSUMPTIONS.md.I noted it but have not fixed it yet.
+The editor's first version left out the separate cash and UPI columns, and showed a difference of 951 on R1's SF3022 row while R1's total difference was 1250. I caught it by comparing the running page with ASSUMPTIONS.md. I got it fixed .
 
 ## One bug I hit and how I fixed it
 `git remote set-url` failed with "not a git repository" because I ran it outside the repo folder. I cloned the renamed repository again and worked inside that folder.
