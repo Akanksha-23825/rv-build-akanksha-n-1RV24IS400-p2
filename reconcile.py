@@ -22,68 +22,86 @@ def reconcile(expected=None, collections=None):
 
     expected = expected.copy()
     collections = collections.copy()
+    expected_lookup = expected.set_index("shipment_id")
+
+    # Exact duplicate rows count once; different collection times count separately.
+    counted_collections = collections.drop_duplicates().copy()
+    counted_collections["expected_rider_id"] = counted_collections["shipment_id"].map(expected_lookup["rider_id"])
+    counted_collections["is_unverified"] = counted_collections["expected_rider_id"].isna()
+    counted_collections["is_refund"] = counted_collections["amount"] < 0
+    counted_collections.loc[counted_collections["is_refund"], "rider_id"] = counted_collections.loc[
+        counted_collections["is_refund"], "expected_rider_id"
+    ]
+    counted_collections["counted"] = ~counted_collections["is_unverified"]
+    counted = counted_collections[counted_collections["counted"]].copy()
+
+    expected["has_collection"] = expected["shipment_id"].isin(counted["shipment_id"])
     expected["status"] = "active"
-    expected.loc[expected["shipment_id"].isin(["SF3023", "SF3024"]), "status"] = "pending"
-
-    # SF3005 is a double entry: count its two rows once.
-    duplicate_mask = collections["shipment_id"].eq("SF3005")
-    counted_collections = collections.loc[~duplicate_mask].copy()
-    counted_collections = pd.concat(
-        [counted_collections, collections.loc[duplicate_mask].drop_duplicates("shipment_id")],
-        ignore_index=True,
-    )
-
-    # SF3999 is unverified and stays outside rider totals.
-    counted_collections = counted_collections[counted_collections["shipment_id"] != "SF3999"]
-
-    # SF3022 was collected by R1 on R3's behalf; count it for R1.
-    counted_collections.loc[counted_collections["shipment_id"].eq("SF3022"), "rider_id"] = "R1"
-    # SF3007's -₹200 refund belongs to the R3 parcel; do not reduce R4's totals.
-    counted_collections.loc[counted_collections["shipment_id"].eq("SF3007"), "rider_id"] = "R3"
+    expected.loc[(~expected["has_collection"]) & expected["expected_amount"].gt(0), "status"] = "pending"
 
     totals = expected.groupby("rider_id", as_index=False).agg(total_expected=("expected_amount", "sum"))
     pending_by_rider = expected[expected["status"] == "pending"].groupby("rider_id")["expected_amount"].sum()
     totals["pending"] = totals["rider_id"].map(pending_by_rider).fillna(0)
-    collected_by_rider = counted_collections.groupby("rider_id")["amount"].sum()
-    totals["total_collected"] = totals["rider_id"].map(collected_by_rider).fillna(0)
+    totals["total_collected"] = totals["rider_id"].map(counted.groupby("rider_id")["amount"].sum()).fillna(0)
+    mode_totals = counted.pivot_table(index="rider_id", columns="mode", values="amount", aggfunc="sum", fill_value=0)
+    totals["cash"] = totals["rider_id"].map(mode_totals.get("CASH", pd.Series(dtype=float))).fillna(0)
+    totals["upi"] = totals["rider_id"].map(mode_totals.get("UPI", pd.Series(dtype=float))).fillna(0)
     totals["difference"] = totals["total_collected"] - (totals["total_expected"] - totals["pending"])
 
-    expected_by_shipment = expected.set_index("shipment_id")
-    mismatch_rows = []
+    original_counts = collections.groupby("shipment_id").size()
+    distinct_counts = counted_collections.groupby("shipment_id").size()
+    mismatches = []
 
-    def add(shipment_id, rider_id, collected, reason, status="mismatch"):
-        expected_amount = expected_by_shipment.loc[shipment_id, "expected_amount"] if shipment_id in expected_by_shipment.index else None
-        mismatch_rows.append({
+    def add(shipment_id, rider_id, expected_amount, collected, reason, status="mismatch"):
+        mismatches.append({
             "rider_id": rider_id,
             "shipment_id": shipment_id,
             "expected": expected_amount,
             "collected": collected,
-            "difference": None if expected_amount is None else collected - expected_amount,
+            "difference": 0 if status == "pending" else collected - expected_amount,
             "status": status,
             "reason": reason,
         })
 
-    add("SF3005", "R1", 2100, "Duplicate entry; counted once and flagged.")
-    add("SF3009", "R5", 598,  "Collected twice; extra ₹299 flagged.")
-    add("SF3022", "R1", 1250, "Assigned to R3 but recorded by R1; ₹1,250 differs from ₹299 expected.")
-    add("SF3022", "R3", 0, "Collected by R1 on R3's behalf; R3 is ₹299 short.")
-    add("SF3007", "R3", 599, "R4's -₹200 is a refund; net collection is ₹599, so R3 is ₹200 short.")
-    add("SF3003", "R4", 399, "₹100 short.")
-    add("SF3100", "R2", 0, "No collection record; flag for checking.")
-    add("SF3023", "R4", 0, "No record; pending and excluded from the difference.", "pending")
-    add("SF3024", "R5", 0, "No record; pending and excluded from the difference.", "pending")
+    for shipment_id, row in expected.set_index("shipment_id").iterrows():
+        shipment_rows = counted[counted["shipment_id"] == shipment_id]
+        collected = shipment_rows.loc[shipment_rows["rider_id"] == row["rider_id"], "amount"].sum()
+        duplicate = original_counts.get(shipment_id, 0) > distinct_counts.get(shipment_id, 0)
+        multiple_collections = len(shipment_rows) > 1
+        cross_rider = any(shipment_rows["rider_id"] != row["rider_id"])
 
-    unverified = pd.DataFrame([{
-        "rider_id": "R3",
-        "shipment_id": "SF3999",
-        "expected": None,
-        "collected": 650,
-        "difference": None,
-        "status": "unverified",
-        "reason": "Not in expected file; shown outside R3's totals.",
-    }])
-    mismatches = pd.DataFrame(mismatch_rows)
-    return totals, mismatches, unverified
+        if row["status"] == "pending":
+            add(shipment_id, row["rider_id"], row["expected_amount"], 0,
+                "No collection record; pending and excluded from the difference.", "pending")
+        elif duplicate or cross_rider or collected != row["expected_amount"] or not row["has_collection"]:
+            if cross_rider:
+                reason = "Collected by another rider; review the rider assignment and amount."
+            elif duplicate:
+                reason = "Duplicate collection entries; review the extra amount."
+            elif not row["has_collection"]:
+                reason = "No collection record; flag for checking."
+            elif multiple_collections and collected > row["expected_amount"]:
+                reason = "Multiple collection records caused the collected amount to exceed expected."
+            elif shipment_rows["amount"].lt(0).any():
+                reason = "Refund applied; net collection is below expected."
+            else:
+                reason = "Collected amount does not match expected amount."
+            add(shipment_id, row["rider_id"], row["expected_amount"], collected, reason)
+
+    for _, row in counted_collections[counted_collections["counted"]].iterrows():
+        if row["rider_id"] != row["expected_rider_id"]:
+            add(row["shipment_id"], row["rider_id"], 0, row["amount"],
+                "Collected by another rider; review the rider assignment and amount.")
+
+    unverified = counted_collections[counted_collections["is_unverified"]].rename(columns={"amount": "collected"})[
+        ["rider_id", "shipment_id", "collected"]
+    ].copy()
+    unverified["expected"] = None
+    unverified["difference"] = None
+    unverified["status"] = "unverified"
+    unverified["reason"] = "Not in expected file; shown outside rider totals."
+    unverified = unverified[["rider_id", "shipment_id", "expected", "collected", "difference", "status", "reason"]]
+    return totals, pd.DataFrame(mismatches), unverified
 
 
 if __name__ == "__main__":
